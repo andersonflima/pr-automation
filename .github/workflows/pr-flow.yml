@@ -39,9 +39,9 @@ on:
         type: string
         default: "^(feature|feat|fix|bugfix|hotfix|chore|ci|docs|refactor|perf|test|build|style|revert|deps|release)/"
       merge_method:
-        description: Método do merge das branches de trabalho (squash, merge ou rebase).
+        description: Método do merge das branches de trabalho (squash, merge ou rebase). Padrão do dono - merge commit, nunca squash.
         type: string
-        default: squash
+        default: merge
       merge_commit_pattern:
         description: Regex (ERE) das branches de trabalho que entram com merge commit, não com merge_method (sincronizações que precisam manter a ancestralidade).
         type: string
@@ -107,6 +107,16 @@ env:
         esac
       done
       return 1
+    }
+    # Desarma o merge automático já ligado de um PR segurado (rótulo hold/freeze posto DEPOIS de armar: sem isto o
+    # GitHub mergeia assim que os checks passam, como no #1575 do tesus-saas). Sem merge automático ligado: não faz nada.
+    disarm_merge() {
+      local pr=$1 info
+      info=$(gh pr view "$pr" --repo "$GITHUB_REPOSITORY" --json state,autoMergeRequest 2>/dev/null || true)
+      [ "$(jq -r '.state // ""' <<<"$info" 2>/dev/null)" = OPEN ] || return 0
+      [ "$(jq -r '.autoMergeRequest != null' <<<"$info" 2>/dev/null)" = true ] || return 0
+      gh pr merge "$pr" --repo "$GITHUB_REPOSITORY" --disable-auto \
+        && echo "PR #$pr: merge automático desarmado."
     }
     arm_merge() {
       local pr=$1 method=$2 tries=${ARM_TRIES:-60} stable=0 info state armed mss out
@@ -198,6 +208,7 @@ jobs:
           require_checks "$BASE"
           if reason=$(hold_reason "$PR"); then
             echo "::notice::PR #$PR seguro ($reason); não ligo o merge automático."
+            if [ "$DRY_RUN" != true ]; then disarm_merge "$PR" || echo "::warning::Não consegui desarmar o merge automático do PR #$PR."; fi
             exit 0
           fi
           if [ "$DRY_RUN" = true ]; then echo "dry-run: ligaria o merge automático do PR #$PR."; exit 0; fi
