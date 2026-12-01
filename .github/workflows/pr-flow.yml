@@ -46,6 +46,18 @@ on:
         description: Regex (ERE) das branches de trabalho que entram com merge commit, não com merge_method (sincronizações que precisam manter a ancestralidade).
         type: string
         default: "^(chore/sync-|sync/|back-?merge/)"
+      hold_labels:
+        description: Rótulos (separados por vírgula) que seguram o PR - sem merge automático e sem rearmar enquanto um deles estiver no PR.
+        type: string
+        default: "freeze,hold"
+      freeze_variable:
+        description: Valor da variável de repositório/organização HOMOLOG_FREEZE (passe ${{ vars.HOMOLOG_FREEZE }}). Com `true`, a promoção não liga o merge automático e desarma o que já estiver ligado.
+        type: string
+        default: ""
+      dry_run:
+        description: Só decide e relata (decisão de congelamento), sem abrir PR, armar, desarmar nem mergear.
+        type: boolean
+        default: false
     secrets:
       app_private_key:
         required: true
@@ -79,6 +91,22 @@ env:
         return 1
       fi
       echo "$base exige checks (proteção: $classic, rulesets: $rules)."
+    }
+    # Congelamento: devolve (stdout) o motivo e status 0 quando o PR deve ficar sem merge automático;
+    # status 1 quando pode armar. FREEZE_VAR é o valor de HOMOLOG_FREEZE; HOLD_LABELS, a lista de rótulos.
+    hold_reason() {
+      local pr=$1 labels l
+      if [ "$(printf '%s' "${FREEZE_VAR:-}" | tr '[:upper:]' '[:lower:]')" = "true" ]; then
+        echo "variável HOMOLOG_FREEZE=true"
+        return 0
+      fi
+      labels=$(gh pr view "$pr" --repo "$GITHUB_REPOSITORY" --json labels --jq '[.labels[].name] | join(",")' 2>/dev/null || true)
+      for l in $(printf '%s' "${HOLD_LABELS:-freeze,hold}" | tr ',' ' '); do
+        case ",$labels," in
+          *",$l,"*) echo "rótulo $l"; return 0 ;;
+        esac
+      done
+      return 1
     }
     arm_merge() {
       local pr=$1 method=$2 tries=${ARM_TRIES:-60} stable=0 info state armed mss out
@@ -163,9 +191,16 @@ jobs:
           BASE: ${{ inputs.integration_branch }}
           PR: ${{ github.event.pull_request.number }}
           METHOD: ${{ steps.match.outputs.method }}
+          HOLD_LABELS: ${{ inputs.hold_labels }}
+          DRY_RUN: ${{ inputs.dry_run }}
         run: |
           eval "$ARM_MERGE"
           require_checks "$BASE"
+          if reason=$(hold_reason "$PR"); then
+            echo "::notice::PR #$PR seguro ($reason); não ligo o merge automático."
+            exit 0
+          fi
+          if [ "$DRY_RUN" = true ]; then echo "dry-run: ligaria o merge automático do PR #$PR."; exit 0; fi
           arm_merge "$PR" "--$METHOD" --delete-branch
 
   promote:
@@ -190,6 +225,9 @@ jobs:
           GH_TOKEN: ${{ steps.app.outputs.token }}
           BASE: ${{ inputs.promotion_branch }}
           HEAD: ${{ inputs.integration_branch }}
+          FREEZE_VAR: ${{ inputs.freeze_variable }}
+          HOLD_LABELS: ${{ inputs.hold_labels }}
+          DRY_RUN: ${{ inputs.dry_run }}
         run: |
           eval "$ARM_MERGE"
           require_checks "$BASE"
@@ -199,11 +237,25 @@ jobs:
             exit 0
           fi
           pr=$(gh pr list --repo "$GITHUB_REPOSITORY" --base "$BASE" --head "$HEAD" --state open --json number --jq '.[0].number')
+          if [ "$DRY_RUN" = true ]; then
+            if [ -n "$pr" ] && reason=$(hold_reason "$pr"); then echo "dry-run: PR #$pr congelado ($reason); não armaria."
+            elif [ -z "$pr" ] && [ "$(printf '%s' "${FREEZE_VAR:-}" | tr '[:upper:]' '[:lower:]')" = true ]; then echo "dry-run: abriria o PR de promoção sem armar (HOMOLOG_FREEZE=true)."
+            else echo "dry-run: abriria/armaria o PR de promoção."; fi
+            exit 0
+          fi
           if [ -z "$pr" ]; then
             body=$(printf 'Promoção automática de `%s` para `%s`.\n\nCommits incluídos:\n\n%s\n' "$HEAD" "$BASE" \
               "$(gh api "repos/$GITHUB_REPOSITORY/compare/$BASE...$HEAD" --jq '.commits[] | "- " + (.commit.message | split("\n")[0])')")
             url=$(gh pr create --repo "$GITHUB_REPOSITORY" --base "$BASE" --head "$HEAD" \
               --title "release: $HEAD → $BASE" --body "$body")
             pr=${url##*/}
+          fi
+          # Congelamento: não arma, desarma o que estiver armado e marca o PR; nunca rearma enquanto durar.
+          if reason=$(hold_reason "$pr"); then
+            echo "::notice::Promoção #$pr congelada ($reason); sem merge automático."
+            gh pr merge "$pr" --repo "$GITHUB_REPOSITORY" --disable-auto >/dev/null 2>&1 || true
+            gh label create freeze --repo "$GITHUB_REPOSITORY" --description "Promoção congelada: sem merge automático" --color d73a4a >/dev/null 2>&1 || true
+            gh pr edit "$pr" --repo "$GITHUB_REPOSITORY" --add-label freeze >/dev/null 2>&1 || true
+            exit 0
           fi
           arm_merge "$pr" --merge
