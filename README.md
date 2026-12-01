@@ -63,3 +63,11 @@ jobs:
 ```
 
 Descongelar: apague o rótulo `freeze`/`hold` (ou ponha `HOMOLOG_FREEZE=false`) e arme à mão (`gh pr merge N --auto --merge`) ou espere o próximo push na integração. A regra está provada por `test/hold-reason.test.sh` (workflow `test`).
+
+
+## Validação e tag `v1`
+
+Os repositórios que chamam usam `@v1`; um workflow inválido na tag derruba todos. Por isso:
+
+- o workflow `test` valida tudo antes do merge: `actionlint` nos workflows e nos exemplos, e `scripts/check-workflows.py` (nenhuma expressão `${{ }}` em `description` de input/secret, que o GitHub avalia e rejeita), cada um com controle negativo (`test/fixtures/bad-description.yml` precisa falhar);
+- a tag `v1` **só anda** pelo workflow `tag-v1`, que roda a mesma validação na `main` e só então move a tag. Não mova `v1` à mão.

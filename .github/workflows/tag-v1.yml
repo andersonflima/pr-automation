@@ -1,0 +1,25 @@
+# Move a tag flutuante v1 SO depois que a validacao dos workflows passa na main.
+# Os repositorios que chamam usam @v1: uma tag movida para um workflow invalido derruba todos (aconteceu com uma
+# expressao em descricao de input). Por isso a tag nunca anda por conta propria: ela depende do job `validate`.
+name: tag-v1
+on:
+  push:
+    branches: [main]
+permissions:
+  contents: read
+jobs:
+  validate:
+    uses: ./.github/workflows/test.yml
+  move-tag:
+    needs: validate
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - name: Mover v1 para este commit
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git tag -f v1 "$GITHUB_SHA"
+          git push -f origin refs/tags/v1

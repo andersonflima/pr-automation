@@ -3,9 +3,26 @@ on:
   pull_request:
   push:
     branches: [main]
+  workflow_call:
 jobs:
   hold-reason:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
       - run: bash test/hold-reason.test.sh
+  validate-workflows:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Instalar actionlint
+        run: bash <(curl -fsSL https://raw.githubusercontent.com/rhysd/actionlint/v1.7.7/scripts/download-actionlint.bash) 1.7.7
+      - name: actionlint nos workflows reais
+        run: ./actionlint -ignore 'SC2016' .github/workflows/*.yml examples/*.yml
+      - name: Guarda de descricao sem expressao (com controle negativo)
+        run: bash test/workflow-guard.test.sh
+      - name: Controle negativo do actionlint (a fixture com expressao na descricao precisa falhar)
+        run: |
+          if ./actionlint test/fixtures/bad-description.yml >/dev/null 2>&1; then
+            echo "actionlint deixou passar a fixture quebrada"; exit 1
+          fi
+          echo "ok - actionlint reprova a fixture"
