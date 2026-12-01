@@ -1,0 +1,11 @@
+name: test
+on:
+  pull_request:
+  push:
+    branches: [main]
+jobs:
+  hold-reason:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: bash test/hold-reason.test.sh

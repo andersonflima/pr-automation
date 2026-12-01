@@ -39,3 +39,27 @@ Todo PR de promoção ou de release aponta para um SHA que já passou pelo CI do
 
 - Recusa quando `main` não exige checks, para nunca ir a produção sem CI.
 - Avisa quando `main` tem commits fora de `homolog`: eles entram no merge, mas devem voltar para `homolog`.
+
+
+## Congelamento (janela de produção)
+
+O `pr-flow` respeita um congelamento da promoção (integração → promoção):
+
+- `freeze_variable: ${{ vars.HOMOLOG_FREEZE }}` — com `true`, o PR de promoção é aberto/reaproveitado **sem** merge automático, o que já estiver armado é desarmado e o PR recebe o rótulo `freeze`.
+- `hold_labels` (padrão `freeze,hold`) — PR com um desses rótulos nunca é armado nem rearmado (vale também para os PRs de branches de trabalho). É o jeito de segurar um PR à mão: ponha o rótulo `hold`/`freeze` e o pr-flow não religa o merge automático em pushes seguintes.
+- `dry_run: true` — só relata a decisão, sem abrir PR, armar, desarmar nem mergear.
+
+Exemplo no repositório que chama:
+
+```yaml
+jobs:
+  flow:
+    uses: andersonflima/pr-automation/.github/workflows/pr-flow.yml@v1
+    with:
+      app_id: ${{ vars.AUTOMATION_APP_ID }}
+      integration_branch: develop
+      promotion_branch: homolog
+      freeze_variable: ${{ vars.HOMOLOG_FREEZE }}
+```
+
+Descongelar: apague o rótulo `freeze`/`hold` (ou ponha `HOMOLOG_FREEZE=false`) e arme à mão (`gh pr merge N --auto --merge`) ou espere o próximo push na integração. A regra está provada por `test/hold-reason.test.sh` (workflow `test`).
