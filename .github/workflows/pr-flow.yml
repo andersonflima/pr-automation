@@ -51,7 +51,7 @@ on:
         type: string
         default: "freeze,hold"
       freeze_variable:
-        description: Valor da variável de repositório/organização HOMOLOG_FREEZE (passe ${{ vars.HOMOLOG_FREEZE }}). Com `true`, a promoção não liga o merge automático e desarma o que já estiver ligado.
+        description: Valor da variável de repositório/organização HOMOLOG_FREEZE (o chamador passa o valor de vars.HOMOLOG_FREEZE). Com `true`, a promoção não liga o merge automático e desarma o que já estiver ligado.
         type: string
         default: ""
       dry_run:
