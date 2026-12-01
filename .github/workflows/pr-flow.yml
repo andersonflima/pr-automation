@@ -39,9 +39,9 @@ on:
         type: string
         default: "^(feature|feat|fix|bugfix|hotfix|chore|ci|docs|refactor|perf|test|build|style|revert|deps|release)/"
       merge_method:
-        description: Método do merge das branches de trabalho (squash, merge ou rebase).
+        description: Método do merge das branches de trabalho (squash, merge ou rebase). Padrão do dono - merge commit, nunca squash.
         type: string
-        default: squash
+        default: merge
       merge_commit_pattern:
         description: Regex (ERE) das branches de trabalho que entram com merge commit, não com merge_method (sincronizações que precisam manter a ancestralidade).
         type: string

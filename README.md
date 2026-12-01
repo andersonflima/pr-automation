@@ -2,7 +2,7 @@
 
 Workflows reutilizáveis de GitHub Actions para uma esteira de PR com merge automático:
 
-1. Um PR de branch de trabalho (`feature/*`, `feat/*`, `fix/*`, `hotfix/*`, `chore/*`, `ci/*`, `docs/*`, `refactor/*`, `release/*` e afins) para a branch de integração (ex. `develop`) recebe merge automático por squash assim que os checks obrigatórios passam. Branches de sincronização (`chore/sync-*`, `sync/*`, `backmerge/*`) entram com merge commit, para manter a ancestralidade.
+1. Um PR de branch de trabalho (`feature/*`, `feat/*`, `fix/*`, `hotfix/*`, `chore/*`, `ci/*`, `docs/*`, `refactor/*`, `release/*` e afins) para a branch de integração (ex. `develop`) recebe merge automático por merge commit (padrão; configurável com `merge_method`) assim que os checks obrigatórios passam. Branches de sincronização (`chore/sync-*`, `sync/*`, `backmerge/*`) entram com merge commit, para manter a ancestralidade.
 2. Cada push na branch de integração abre, ou reaproveita, o PR integração → promoção (ex. `develop` → `homolog`) e liga o merge automático com merge commit quando os checks dele passam.
 
 Os merges usam o token de um GitHub App (`actions/create-github-app-token`), não o `GITHUB_TOKEN`. Um merge feito com o `GITHUB_TOKEN` não dispara outros workflows, e a cadeia merge → PR de promoção → checks → merge → deploy pararia no primeiro passo.
@@ -22,7 +22,7 @@ Os merges usam o token de um GitHub App (`actions/create-github-app-token`), nã
 | `integration_branch` | — | Branch que recebe as branches de trabalho |
 | `promotion_branch` | vazio | Branch que recebe a integração; vazio desliga a promoção |
 | `work_branch_pattern` | `^(feature\|feat\|fix\|bugfix\|hotfix\|chore\|ci\|docs\|refactor\|perf\|test\|build\|style\|revert\|deps\|release)/` | Regex das branches com merge automático |
-| `merge_method` | `squash` | Método do merge das branches de trabalho |
+| `merge_method` | `merge` | Método do merge das branches de trabalho |
 | `merge_commit_pattern` | `^(chore/sync-\|sync/\|back-?merge/)` | Regex das branches que entram com merge commit |
 
 Para repositórios só com `main`, use `integration_branch: main` e deixe `promotion_branch` vazio.
