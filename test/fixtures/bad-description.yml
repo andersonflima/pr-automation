@@ -1,0 +1,14 @@
+# Fixture do controle negativo: a descricao com expressao invalida o workflow chamado.
+name: bad
+on:
+  workflow_call:
+    inputs:
+      freeze_variable:
+        description: Valor de HOMOLOG_FREEZE (passe ${{ vars.HOMOLOG_FREEZE }}).
+        type: string
+        default: ""
+jobs:
+  noop:
+    runs-on: ubuntu-latest
+    steps:
+      - run: echo ok
