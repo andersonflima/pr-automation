@@ -46,7 +46,7 @@ Todo PR de promoção ou de release aponta para um SHA que já passou pelo CI do
 O `pr-flow` respeita um congelamento da promoção (integração → promoção):
 
 - `freeze_variable: ${{ vars.HOMOLOG_FREEZE }}` — com `true`, o PR de promoção é aberto/reaproveitado **sem** merge automático, o que já estiver armado é desarmado e o PR recebe o rótulo `freeze`.
-- `hold_labels` (padrão `freeze,hold`) — PR com um desses rótulos nunca é armado nem rearmado (vale também para os PRs de branches de trabalho). É o jeito de segurar um PR à mão: ponha o rótulo `hold`/`freeze` e o pr-flow não religa o merge automático em pushes seguintes.
+- `hold_labels` (padrão `freeze,hold`) — PR com um desses rótulos nunca é armado nem rearmado (vale também para os PRs de branches de trabalho) e, se já estiver armado, é **desarmado**. É o jeito de segurar um PR à mão: ponha o rótulo `hold`/`freeze` e o pr-flow desliga o merge automático e não o religa em pushes seguintes. Para o desarme valer na hora (sem esperar um push), o repositório que chama precisa incluir `labeled` e `unlabeled` nos `types` do `pull_request`; tirar o rótulo re-arma sozinho.
 - `dry_run: true` — só relata a decisão, sem abrir PR, armar, desarmar nem mergear.
 
 Exemplo no repositório que chama:

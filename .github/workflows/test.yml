@@ -10,6 +10,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - run: bash test/hold-reason.test.sh
+      - run: bash test/hold-disarm.test.sh
   validate-workflows:
     runs-on: ubuntu-latest
     steps:
