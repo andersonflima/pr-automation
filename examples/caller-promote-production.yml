@@ -1,0 +1,24 @@
+# ENTREGA CONTÍNUA: copie para .github/workflows/promote-production.yml.
+# Depois que o Deploy de homolog termina verde (deploy + health), promove EXATAMENTE aquele SHA para main.
+# workflow_run só dispara a partir do arquivo na branch padrão (main).
+name: promote-production
+
+on:
+  workflow_run:
+    workflows: [Deploy]
+    types: [completed]
+    branches: [homolog]
+
+jobs:
+  release:
+    if: github.event.workflow_run.conclusion == 'success' && github.event.workflow_run.event == 'push'
+    uses: andersonflima/pr-automation/.github/workflows/release.yml@v1
+    with:
+      app_id: ${{ vars.AUTOMATION_APP_ID }}
+      validated_branch: homolog
+      production_branch: main
+      validated_sha: ${{ github.event.workflow_run.head_sha }}
+      skip_same_tree: true
+      freeze_variable: ${{ vars.PRODUCTION_FREEZE }}
+    secrets:
+      app_private_key: ${{ secrets.AUTOMATION_APP_PRIVATE_KEY }}
