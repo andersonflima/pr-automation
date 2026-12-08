@@ -1,0 +1,155 @@
+# Guarda de produção: quando o Deploy de produção (push na branch de produção) falha DEPOIS de começar a
+# publicar, volta a produção para o último SHA que teve Deploy de produção verde e avisa.
+#
+# Como o repositório que chama usa:
+#
+#   on:
+#     workflow_run:
+#       workflows: [Deploy]
+#       types: [completed]
+#       branches: [main]
+#   jobs:
+#     guard:
+#       if: github.event.workflow_run.conclusion == 'failure' && github.event.workflow_run.event == 'push'
+#       uses: andersonflima/pr-automation/.github/workflows/production-guard.yml@v1
+#       with:
+#         app_id: ${{ vars.AUTOMATION_APP_ID }}
+#         failed_run_id: ${{ github.event.workflow_run.id }}
+#
+# Contrato com o Deploy do repositório:
+# - aceita `workflow_dispatch` com o input `rollback_sha` (sha40) e, nesse modo, publica ESSE SHA em produção
+#   (build, ship, deploy e o mesmo health), sem exigir que ele seja o head de main — mas exigindo verify verde nele;
+# - nesse modo usa `run-name: rollback <sha40>` (é por ele que a guarda reconhece um rollback verde anterior);
+# - tem um passo cujo nome é `publish_step` (padrão "Ship and publish"): só há o que desfazer se ele rodou.
+#
+# Sem laço: só reage a Deploy disparado por push (o rollback é workflow_dispatch). Se o rollback falhar, o job
+# falha e avisa; não tenta de novo.
+name: production-guard
+
+on:
+  workflow_call:
+    inputs:
+      app_id:
+        description: ID do GitHub App (precisa de actions write para disparar o Deploy).
+        type: string
+        required: true
+      failed_run_id:
+        description: ID da execução do Deploy de produção que falhou (github.event.workflow_run.id).
+        type: string
+        required: true
+      production_branch:
+        description: Branch de produção.
+        type: string
+        default: main
+      publish_step:
+        description: Nome do passo do Deploy que publica; sem ele ter rodado não há rollback.
+        type: string
+        default: Ship and publish
+      notify_url:
+        description: URL opcional (ntfy) que recebe o aviso do rollback.
+        type: string
+        default: ""
+      wait_minutes:
+        description: Quanto tempo esperar o Deploy de rollback terminar.
+        type: number
+        default: 45
+    secrets:
+      app_private_key:
+        required: true
+      notify_token:
+        required: false
+
+permissions:
+  contents: read
+
+jobs:
+  rollback:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    concurrency:
+      group: production-guard-${{ github.repository }}
+      cancel-in-progress: false
+    steps:
+      - name: Token do App
+        id: app
+        uses: actions/create-github-app-token@v2
+        with:
+          app-id: ${{ inputs.app_id }}
+          private-key: ${{ secrets.app_private_key }}
+      - name: Decidir e disparar o rollback
+        env:
+          GH_TOKEN: ${{ steps.app.outputs.token }}
+          RUN_ID: ${{ inputs.failed_run_id }}
+          BRANCH: ${{ inputs.production_branch }}
+          PUBLISH_STEP: ${{ inputs.publish_step }}
+          NOTIFY_URL: ${{ inputs.notify_url }}
+          NOTIFY_TOKEN: ${{ secrets.notify_token }}
+          WAIT_MINUTES: ${{ inputs.wait_minutes }}
+        run: |
+          set -euo pipefail
+          notify() {
+            echo "$1" >> "$GITHUB_STEP_SUMMARY"
+            [ -n "$NOTIFY_URL" ] || return 0
+            curl -fsS --max-time 20 ${NOTIFY_TOKEN:+-H "Authorization: Bearer $NOTIFY_TOKEN"} \
+              -H "Title: produção $GITHUB_REPOSITORY" -H "Tags: rotating_light" -d "$1" "$NOTIFY_URL" >/dev/null \
+              || echo "::warning::aviso não entregue em $NOTIFY_URL"
+          }
+          run=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$RUN_ID")
+          event=$(jq -r '.event' <<<"$run"); head_branch=$(jq -r '.head_branch' <<<"$run")
+          failed_sha=$(jq -r '.head_sha' <<<"$run"); wf_id=$(jq -r '.workflow_id' <<<"$run")
+          wf_path=$(jq -r '.path' <<<"$run"); wf_file=${wf_path##*/}; wf_file=${wf_file%%@*}
+          if [ "$event" != push ] || [ "$head_branch" != "$BRANCH" ] || [ "$(jq -r '.conclusion' <<<"$run")" != failure ]; then
+            echo "Execução $RUN_ID ($event em $head_branch) não é um Deploy de produção por push que falhou; nada a fazer."
+            exit 0
+          fi
+          ran=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$RUN_ID/jobs?per_page=100" \
+            --jq "[.jobs[].steps[]? | select(.name == env.PUBLISH_STEP and (.conclusion == \"success\" or .conclusion == \"failure\"))] | length")
+          if [ "${ran:-0}" = 0 ]; then
+            notify "Deploy de produção ${failed_sha:0:12} falhou ANTES de publicar ($PUBLISH_STEP não rodou): produção intacta, sem rollback. $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$RUN_ID"
+            exit 0
+          fi
+          # Último Deploy de produção verde, de outro SHA, que publicou de verdade (push ou rollback anterior).
+          prev=""
+          while read -r id sha ev title; do
+            [ -n "$id" ] || continue
+            ok=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$id/jobs?per_page=100" \
+              --jq "[.jobs[].steps[]? | select(.name == env.PUBLISH_STEP and .conclusion == \"success\")] | length")
+            [ "${ok:-0}" != 0 ] || continue
+            cand=$sha
+            if [ "$ev" = workflow_dispatch ]; then
+              # Rollback anterior: roda com --ref main, então o head_sha é o de main; o SHA publicado vai no
+              # run-name do Deploy ("rollback <sha40>"). Sem ele no título, a execução não serve de referência.
+              cand=$(printf '%s' "$title" | sed -nE 's/.*rollback ([0-9a-f]{40}).*/\1/p')
+              [ -n "$cand" ] || continue
+            fi
+            if [ "$cand" != "$failed_sha" ]; then prev=$cand; break; fi
+          done < <(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/$wf_id/runs?branch=$BRANCH&status=success&per_page=30" \
+            --jq '.workflow_runs[] | "\(.id) \(.head_sha) \(.event) \(.display_title)"')
+          if [ -z "$prev" ]; then
+            notify "Deploy de produção ${failed_sha:0:12} falhou depois de publicar e NÃO há Deploy verde anterior para voltar. Ação manual. $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$RUN_ID"
+            exit 1
+          fi
+          since=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+          gh workflow run "$wf_file" --repo "$GITHUB_REPOSITORY" --ref "$BRANCH" -f rollback_sha="$prev"
+          notify "Deploy de produção ${failed_sha:0:12} falhou depois de publicar: rollback automático para ${prev:0:12} disparado. Falha: $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$RUN_ID"
+          rb=""
+          for _ in $(seq 1 30); do
+            sleep 10
+            rb=$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/$wf_id/runs?event=workflow_dispatch&branch=$BRANCH&created=%3E%3D$since&per_page=5" \
+              --jq '.workflow_runs[0].id // empty')
+            [ -n "$rb" ] && break
+          done
+          [ -n "$rb" ] || { notify "Rollback para ${prev:0:12} disparado, mas a execução não apareceu. Confira o Deploy."; exit 1; }
+          deadline=$(( $(date +%s) + WAIT_MINUTES * 60 ))
+          while :; do
+            st=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$rb" --jq '"\(.status) \(.conclusion)"')
+            case "$st" in completed*) break ;; esac
+            [ "$(date +%s)" -lt "$deadline" ] || { notify "Rollback para ${prev:0:12} ainda rodando após $WAIT_MINUTES min: $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$rb"; exit 1; }
+            sleep 20
+          done
+          if [ "$st" = "completed success" ]; then
+            notify "Rollback de produção concluído: ${prev:0:12} no ar (health verde). Corrija ${failed_sha:0:12} por PR normal. $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$rb"
+          else
+            notify "ROLLBACK FALHOU ($st) para ${prev:0:12}: ação manual. $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$rb"
+            exit 1
+          fi

@@ -11,6 +11,8 @@ jobs:
       - uses: actions/checkout@v4
       - run: bash test/hold-reason.test.sh
       - run: bash test/hold-disarm.test.sh
+      - run: bash test/release-validated-sha.test.sh
+      - run: bash test/production-guard.test.sh
   validate-workflows:
     runs-on: ubuntu-latest
     steps:
