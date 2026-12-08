@@ -1,0 +1,200 @@
+# Back-merge automático: quando a branch de produção (ex. main) recebe conteúdo que não está nas branches de
+# trabalho (hotfix direto, PR de release que trouxe commits só de main), abre o PR main → alvo para cada alvo
+# (ex. homolog e develop) e liga o merge automático com merge commit. Evita a divergência que acumulou no
+# tesus-runners (19 à frente / 41 atrás em 2026-12-08).
+#
+# Só age quando há CONTEÚDO novo: o merge commit de toda promoção homolog → main já existe só em main e não
+# muda a árvore; abrir back-merge por ele faria main → homolog → main → ... sem fim. O teste é o diff da
+# merge-base até a produção (compare alvo...produção): vazio => nada a fazer.
+#
+# Usa uma branch `back-merge/<produção>-into-<alvo>` (reaproveitada e avançada por fast-forward), nunca a
+# própria main como head do PR, para o --delete-branch não tocar em main. Conflito: o job falha e avisa.
+name: back-merge
+
+on:
+  workflow_call:
+    inputs:
+      app_id:
+        description: ID do GitHub App que executa os merges.
+        type: string
+        required: true
+      production_branch:
+        description: Branch de origem do back-merge (ex. main).
+        type: string
+        default: main
+      target_branches:
+        description: Branches que recebem o back-merge, separadas por vírgula, na ordem (ex. homolog,develop). Branch inexistente é ignorada.
+        type: string
+        default: "homolog,develop"
+      notify_url:
+        description: URL opcional (ntfy) que recebe o aviso de conflito.
+        type: string
+        default: ""
+    secrets:
+      app_private_key:
+        required: true
+      notify_token:
+        required: false
+
+permissions:
+  contents: read
+
+env:
+  # Funções compartilhadas pelos jobs (carregadas com eval).
+  #
+  # require_checks: falha quando a branch não exige nenhum check (proteção
+  # clássica ou ruleset).
+  #
+  # arm_merge: liga o merge automático e confere que ele ficou ligado. Quando o
+  # SHA do PR já tem os checks obrigatórios verdes (o caso de todo PR de
+  # promoção, porque o CI do push na branch de origem roda no mesmo SHA), o
+  # GitHub recusa armar ("Pull request is in clean status") ou tenta o merge na
+  # hora e desarma com "Repository rule violations found" assim que o CI do
+  # pull_request entra pendente. Nesses casos faz o merge direto quando o PR
+  # está CLEAN e volta a armar quando está BLOCKED, até ficar armado e estável
+  # ou mergeado. O App não é bypass: o merge direto também exige os checks.
+  ARM_MERGE: |
+    require_checks() {
+      local base=$1 classic rules
+      classic=$(gh api "repos/$GITHUB_REPOSITORY/branches/$base" \
+        --jq '[.protection.required_status_checks.checks[]?.context, .protection.required_status_checks.contexts[]?] | unique | length' 2>/dev/null || echo 0)
+      rules=$(gh api "repos/$GITHUB_REPOSITORY/rules/branches/$base" \
+        --jq '[.[] | select(.type == "required_status_checks") | .parameters.required_status_checks[]] | length' 2>/dev/null || echo 0)
+      if [ "${classic:-0}" -eq 0 ] && [ "${rules:-0}" -eq 0 ]; then
+        echo "::error::$base não exige nenhum check; o merge automático seria imediato, sem CI. Configure proteção ou ruleset com checks obrigatórios."
+        return 1
+      fi
+      echo "$base exige checks (proteção: $classic, rulesets: $rules)."
+    }
+    hold_reason() {
+      local pr=$1 labels l
+      if [ "$(printf '%s' "${FREEZE_VAR:-}" | tr '[:upper:]' '[:lower:]')" = "true" ]; then
+        echo "variável de congelamento=true"
+        return 0
+      fi
+      labels=$(gh pr view "$pr" --repo "$GITHUB_REPOSITORY" --json labels --jq '[.labels[].name] | join(",")' 2>/dev/null || true)
+      for l in $(printf '%s' "${HOLD_LABELS:-freeze,hold}" | tr ',' ' '); do
+        case ",$labels," in
+          *",$l,"*) echo "rótulo $l"; return 0 ;;
+        esac
+      done
+      return 1
+    }
+    # same_tree base head: status 0 quando head não traz CONTEÚDO novo para base (o diff da merge-base até
+    # head é vazio: só merge commits de promoção/back-merge). Falha de API conta como "tem conteúdo".
+    same_tree() {
+      local n
+      n=$(gh api "repos/$GITHUB_REPOSITORY/compare/$1...$2" --jq '.files | length' 2>/dev/null || true)
+      [ "$n" = 0 ]
+    }
+    # EXPECT_HEAD (opcional): o SHA validado. Se o head do PR mudar durante a espera, o PR passou a carregar
+    # commits que ainda não passaram pelo deploy da validada: para sem erro (o deploy deles promove).
+    arm_merge() {
+      local pr=$1 method=$2 tries=${ARM_TRIES:-60} stable=0 info state armed mss out head
+      shift 2
+      for _ in $(seq 1 "$tries"); do
+        info=$(gh pr view "$pr" --repo "$GITHUB_REPOSITORY" --json state,autoMergeRequest,mergeStateStatus,headRefOid)
+        state=$(jq -r '.state' <<<"$info")
+        head=$(jq -r '.headRefOid' <<<"$info")
+        if [ "$state" = OPEN ] && [ -n "${EXPECT_HEAD:-}" ] && [ "$head" != "$EXPECT_HEAD" ]; then
+          echo "::notice::PR #$pr agora aponta para $head, não para o SHA validado $EXPECT_HEAD; a promoção dele sai do próximo deploy verde."
+          return 0
+        fi
+        armed=$(jq -r '.autoMergeRequest != null' <<<"$info")
+        mss=$(jq -r '.mergeStateStatus' <<<"$info")
+        case "$state" in
+          MERGED) echo "PR #$pr mergeado."; return 0 ;;
+          CLOSED) echo "::error::PR #$pr foi fechado sem merge."; return 1 ;;
+        esac
+        if [ "$armed" = true ]; then
+          stable=$((stable + 1))
+          if [ "$stable" -ge 3 ]; then
+            echo "PR #$pr: merge automático ligado; entra quando os checks obrigatórios passarem."
+            return 0
+          fi
+        else
+          stable=0
+          case "$mss" in
+            CLEAN|HAS_HOOKS)
+              out=$(gh pr merge "$pr" --repo "$GITHUB_REPOSITORY" "$method" "$@" 2>&1) \
+                || echo "Merge direto recusado por enquanto: $out" ;;
+            DIRTY)
+              echo "::error::PR #$pr tem conflito com a base; resolva para o merge automático seguir."
+              return 1 ;;
+            *)
+              out=$(gh pr merge "$pr" --repo "$GITHUB_REPOSITORY" --auto "$method" "$@" 2>&1) \
+                || echo "Merge automático não ligou ainda ($mss): $out" ;;
+          esac
+        fi
+        sleep 10
+      done
+      echo "::error::PR #$pr não ficou com merge automático ligado nem foi mergeado."
+      return 1
+    }
+
+jobs:
+  back-merge:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    concurrency:
+      group: back-merge-${{ github.repository }}
+      cancel-in-progress: false
+    steps:
+      - name: Token do App
+        id: app
+        uses: actions/create-github-app-token@v2
+        with:
+          app-id: ${{ inputs.app_id }}
+          private-key: ${{ secrets.app_private_key }}
+      - name: Abrir ou avançar os PRs de back-merge
+        env:
+          GH_TOKEN: ${{ steps.app.outputs.token }}
+          SOURCE: ${{ inputs.production_branch }}
+          TARGETS: ${{ inputs.target_branches }}
+          NOTIFY_URL: ${{ inputs.notify_url }}
+          NOTIFY_TOKEN: ${{ secrets.notify_token }}
+        run: |
+          eval "$ARM_MERGE"
+          notify() {
+            [ -n "$NOTIFY_URL" ] || return 0
+            curl -fsS --max-time 20 ${NOTIFY_TOKEN:+-H "Authorization: Bearer $NOTIFY_TOKEN"} \
+              -H "Title: back-merge $GITHUB_REPOSITORY" -H "Tags: warning" -d "$1" "$NOTIFY_URL" >/dev/null \
+              || echo "::warning::aviso não entregue em $NOTIFY_URL"
+          }
+          sha=$(gh api "repos/$GITHUB_REPOSITORY/git/ref/heads/$SOURCE" --jq '.object.sha')
+          status=0
+          for target in $(printf '%s' "$TARGETS" | tr ',' ' '); do
+            if ! gh api "repos/$GITHUB_REPOSITORY/git/ref/heads/$target" >/dev/null 2>&1; then
+              echo "$target não existe; ignorado."
+              continue
+            fi
+            compare=$(gh api "repos/$GITHUB_REPOSITORY/compare/$target...$sha")
+            if [ "$(jq -r '.ahead_by' <<<"$compare")" = 0 ] || [ "$(jq -r '.files | length' <<<"$compare")" = 0 ]; then
+              echo "$target já contém o conteúdo de $SOURCE ($sha); nada a fazer."
+              continue
+            fi
+            require_checks "$target" || { status=1; continue; }
+            branch="back-merge/$SOURCE-into-$target"
+            if gh api "repos/$GITHUB_REPOSITORY/git/ref/heads/$branch" >/dev/null 2>&1; then
+              # Fast-forward apenas (force=false): a branch só recebe SHAs de $SOURCE.
+              gh api -X PATCH "repos/$GITHUB_REPOSITORY/git/refs/heads/$branch" -f sha="$sha" -F force=false >/dev/null \
+                || { echo "::error::$branch não avança por fast-forward até $sha"; status=1; continue; }
+            else
+              gh api -X POST "repos/$GITHUB_REPOSITORY/git/refs" -f ref="refs/heads/$branch" -f sha="$sha" >/dev/null
+            fi
+            pr=$(gh pr list --repo "$GITHUB_REPOSITORY" --base "$target" --head "$branch" --state open --json number --jq '.[0].number')
+            if [ -z "$pr" ]; then
+              body=$(printf 'Back-merge automático de `%s` (%s) para `%s`: conteúdo que entrou em produção sem passar por `%s`.\n\nArquivos: %s\n' \
+                "$SOURCE" "${sha:0:12}" "$target" "$target" "$(jq -r '[.files[].filename] | .[:20] | join(", ")' <<<"$compare")")
+              url=$(gh pr create --repo "$GITHUB_REPOSITORY" --base "$target" --head "$branch" \
+                --title "back-merge: $SOURCE → $target" --body "$body")
+              pr=${url##*/}
+            fi
+            if ! arm_merge "$pr" --merge --delete-branch; then
+              notify "back-merge $SOURCE → $target em $GITHUB_REPOSITORY parado (PR #$pr): resolva o conflito. $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/pull/$pr"
+              status=1
+              continue
+            fi
+            echo "PR #$pr: back-merge $SOURCE → $target ligado ou mergeado." >> "$GITHUB_STEP_SUMMARY"
+          done
+          exit "$status"

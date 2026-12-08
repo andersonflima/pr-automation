@@ -1,0 +1,19 @@
+# ENTREGA CONTÍNUA: copie para .github/workflows/back-merge.yml.
+# Conteúdo que chega a main sem passar por homolog/develop (hotfix) volta para elas por PR com merge commit.
+name: back-merge
+
+on:
+  push:
+    branches: [main]
+
+jobs:
+  back-merge:
+    uses: andersonflima/pr-automation/.github/workflows/back-merge.yml@v1
+    with:
+      app_id: ${{ vars.AUTOMATION_APP_ID }}
+      production_branch: main
+      target_branches: homolog,develop
+      notify_url: ${{ vars.CD_NOTIFY_URL }}
+    secrets:
+      app_private_key: ${{ secrets.AUTOMATION_APP_PRIVATE_KEY }}
+      notify_token: ${{ secrets.CD_NOTIFY_TOKEN }}
