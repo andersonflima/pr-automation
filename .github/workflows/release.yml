@@ -1,8 +1,13 @@
-# Release sob demanda: promove a branch validada (ex. homolog) para a de
-# produção (ex. main).
+# Release: promove a branch validada (ex. homolog) para a de produção (ex. main).
 #
-# Disparado à mão (workflow_dispatch no repositório que chama), nunca a cada
-# push: subir para produção é decisão do dono. Abre (ou reaproveita) o PR
+# Dois modos de chamar:
+# - Sob demanda (workflow_dispatch no repositório que chama), como sempre foi.
+# - ENTREGA CONTÍNUA (desde 2026-12-08): o chamador dispara por
+#   `workflow_run` do Deploy da branch validada concluído com sucesso e passa
+#   `validated_sha` (o head_sha do deploy). Só promove se a branch validada
+#   ainda está exatamente nesse SHA, e o merge usa --match-head-commit: nada
+#   que não passou pelo deploy+health de homolog chega à produção. Se a
+#   validada avançou, sai sem erro; a promoção do SHA novo sai do deploy dele. Abre (ou reaproveita) o PR
 # validada → produção e liga o merge automático com merge commit, para manter a
 # ancestralidade; o merge só acontece quando os checks obrigatórios da branch de
 # produção passam, e o deploy de produção segue do push na branch de produção.
@@ -30,6 +35,22 @@ on:
         description: Branch de produção (ex. main).
         type: string
         default: main
+      validated_sha:
+        description: SHA que passou pelo deploy e health da branch validada. Vazio promove o head atual (modo manual).
+        type: string
+        default: ""
+      skip_same_tree:
+        description: Não abre PR quando a validada não traz conteúdo novo (só merge commits de back-merge), evitando ciclo de PRs vazios.
+        type: boolean
+        default: false
+      freeze_variable:
+        description: Valor de uma variável de congelamento (ex. vars.PRODUCTION_FREEZE). Com `true`, abre o PR sem merge automático e desarma o que estiver ligado.
+        type: string
+        default: ""
+      hold_labels:
+        description: Rótulos (separados por vírgula) que seguram o PR de release.
+        type: string
+        default: "freeze,hold"
     secrets:
       app_private_key:
         required: true
@@ -64,12 +85,40 @@ env:
       fi
       echo "$base exige checks (proteção: $classic, rulesets: $rules)."
     }
+    hold_reason() {
+      local pr=$1 labels l
+      if [ "$(printf '%s' "${FREEZE_VAR:-}" | tr '[:upper:]' '[:lower:]')" = "true" ]; then
+        echo "variável de congelamento=true"
+        return 0
+      fi
+      labels=$(gh pr view "$pr" --repo "$GITHUB_REPOSITORY" --json labels --jq '[.labels[].name] | join(",")' 2>/dev/null || true)
+      for l in $(printf '%s' "${HOLD_LABELS:-freeze,hold}" | tr ',' ' '); do
+        case ",$labels," in
+          *",$l,"*) echo "rótulo $l"; return 0 ;;
+        esac
+      done
+      return 1
+    }
+    # same_tree base head: status 0 quando head não traz CONTEÚDO novo para base (o diff da merge-base até
+    # head é vazio: só merge commits de promoção/back-merge). Falha de API conta como "tem conteúdo".
+    same_tree() {
+      local n
+      n=$(gh api "repos/$GITHUB_REPOSITORY/compare/$1...$2" --jq '.files | length' 2>/dev/null || true)
+      [ "$n" = 0 ]
+    }
+    # EXPECT_HEAD (opcional): o SHA validado. Se o head do PR mudar durante a espera, o PR passou a carregar
+    # commits que ainda não passaram pelo deploy da validada: para sem erro (o deploy deles promove).
     arm_merge() {
-      local pr=$1 method=$2 tries=${ARM_TRIES:-60} stable=0 info state armed mss out
+      local pr=$1 method=$2 tries=${ARM_TRIES:-60} stable=0 info state armed mss out head
       shift 2
       for _ in $(seq 1 "$tries"); do
-        info=$(gh pr view "$pr" --repo "$GITHUB_REPOSITORY" --json state,autoMergeRequest,mergeStateStatus)
+        info=$(gh pr view "$pr" --repo "$GITHUB_REPOSITORY" --json state,autoMergeRequest,mergeStateStatus,headRefOid)
         state=$(jq -r '.state' <<<"$info")
+        head=$(jq -r '.headRefOid' <<<"$info")
+        if [ "$state" = OPEN ] && [ -n "${EXPECT_HEAD:-}" ] && [ "$head" != "$EXPECT_HEAD" ]; then
+          echo "::notice::PR #$pr agora aponta para $head, não para o SHA validado $EXPECT_HEAD; a promoção dele sai do próximo deploy verde."
+          return 0
+        fi
         armed=$(jq -r '.autoMergeRequest != null' <<<"$info")
         mss=$(jq -r '.mergeStateStatus' <<<"$info")
         case "$state" in
@@ -121,9 +170,22 @@ jobs:
           GH_TOKEN: ${{ steps.app.outputs.token }}
           BASE: ${{ inputs.production_branch }}
           HEAD: ${{ inputs.validated_branch }}
+          VALIDATED_SHA: ${{ inputs.validated_sha }}
+          SKIP_SAME_TREE: ${{ inputs.skip_same_tree }}
+          FREEZE_VAR: ${{ inputs.freeze_variable }}
+          HOLD_LABELS: ${{ inputs.hold_labels }}
         run: |
           eval "$ARM_MERGE"
           require_checks "$BASE"
+          if [ -n "$VALIDATED_SHA" ]; then
+            printf '%s' "$VALIDATED_SHA" | grep -Eq '^[0-9a-f]{40}$' || { echo "::error::validated_sha inválido: $VALIDATED_SHA"; exit 1; }
+            current=$(gh api "repos/$GITHUB_REPOSITORY/git/ref/heads/$HEAD" --jq '.object.sha')
+            if [ "$current" != "$VALIDATED_SHA" ]; then
+              echo "::notice::$HEAD avançou para $current depois do deploy validado de $VALIDATED_SHA; a promoção sai do deploy do SHA novo."
+              exit 0
+            fi
+            export EXPECT_HEAD="$VALIDATED_SHA"
+          fi
           compare=$(gh api "repos/$GITHUB_REPOSITORY/compare/$BASE...$HEAD")
           ahead=$(jq -r '.ahead_by' <<<"$compare")
           behind=$(jq -r '.behind_by' <<<"$compare")
@@ -131,16 +193,31 @@ jobs:
             echo "$HEAD não tem nada à frente de $BASE; produção já está em dia."
             exit 0
           fi
+          if [ "$SKIP_SAME_TREE" = true ] && same_tree "$BASE" "$HEAD"; then
+            echo "$HEAD está $ahead commit(s) à frente de $BASE, mas sem conteúdo novo (só merge commits); nada a promover."
+            exit 0
+          fi
           if [ "$behind" != "0" ]; then
-            echo "::warning::$BASE tem $behind commit(s) fora de $HEAD; entram no merge, mas traga-os para $HEAD depois."
+            echo "::warning::$BASE tem $behind commit(s) fora de $HEAD; entram no merge, mas traga-os para $HEAD depois (back-merge.yml)."
           fi
           pr=$(gh pr list --repo "$GITHUB_REPOSITORY" --base "$BASE" --head "$HEAD" --state open --json number --jq '.[0].number')
           if [ -z "$pr" ]; then
-            body=$(printf 'Release de `%s` para `%s` (produção), disparada por @%s.\n\nCommits incluídos:\n\n%s\n' "$HEAD" "$BASE" "$GITHUB_ACTOR" \
+            origin="disparada por @$GITHUB_ACTOR"
+            [ -n "$VALIDATED_SHA" ] && origin="automática após deploy e health de \`$HEAD\` em \`${VALIDATED_SHA:0:12}\`"
+            body=$(printf 'Release de `%s` para `%s` (produção), %s.\n\nCommits incluídos:\n\n%s\n' "$HEAD" "$BASE" "$origin" \
               "$(jq -r '.commits[] | "- " + (.commit.message | split("\n")[0])' <<<"$compare")")
             url=$(gh pr create --repo "$GITHUB_REPOSITORY" --base "$BASE" --head "$HEAD" \
               --title "release: $HEAD → $BASE (produção)" --body "$body")
             pr=${url##*/}
           fi
-          arm_merge "$pr" --merge
+          if reason=$(hold_reason "$pr"); then
+            echo "::notice::Release #$pr segura ($reason); sem merge automático."
+            gh pr merge "$pr" --repo "$GITHUB_REPOSITORY" --disable-auto >/dev/null 2>&1 || true
+            exit 0
+          fi
+          if [ -n "$VALIDATED_SHA" ]; then
+            arm_merge "$pr" --merge --match-head-commit "$VALIDATED_SHA"
+          else
+            arm_merge "$pr" --merge
+          fi
           echo "PR #$pr: merge automático ligado (ou já mergeado); entra em $BASE quando os checks obrigatórios passarem." >> "$GITHUB_STEP_SUMMARY"

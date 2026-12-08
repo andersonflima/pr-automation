@@ -71,3 +71,26 @@ Os repositórios que chamam usam `@v1`; um workflow inválido na tag derruba tod
 
 - o workflow `test` valida tudo antes do merge: `actionlint` nos workflows e nos exemplos, e `scripts/check-workflows.py` (nenhuma expressão `${{ }}` em `description` de input/secret, que o GitHub avalia e rejeita), cada um com controle negativo (`test/fixtures/bad-description.yml` precisa falhar);
 - a tag `v1` **só anda** pelo workflow `tag-v1`, que roda a mesma validação na `main` e só então move a tag. Não mova `v1` à mão.
+
+## Entrega contínua (desde 2026-12-08)
+
+Cada trabalho concluído vai para produção em sequência, sem acumular, e sem pular checks:
+
+```
+PR feature/* → develop   (pr-flow: auto-merge com checks verdes; rascunho nunca)
+push develop → PR develop → homolog   (pr-flow promote; skip_same_tree: true)
+push homolog → Deploy homolog (deploy + health)
+Deploy homolog verde → PR homolog → main só daquele SHA   (release.yml com validated_sha; examples/caller-promote-production.yml)
+push main → Deploy produção (deploy + health)
+Deploy produção falhou depois de publicar → redeploy do último SHA verde + aviso   (production-guard.yml)
+push main com conteúdo fora de homolog/develop → PR de back-merge   (back-merge.yml)
+```
+
+- **`release.yml`** ganhou `validated_sha` (só promove se a validada ainda está nesse SHA; merge com `--match-head-commit`; se o head do PR mudar na espera, para sem erro), `skip_same_tree`, `freeze_variable` e `hold_labels`. Sem essas entradas, o comportamento manual é o de antes.
+- **`pr-flow.yml`** ganhou `skip_same_tree` na promoção.
+- **`back-merge.yml`** abre `back-merge/<produção>-into-<alvo>` (fast-forward, nunca força) e arma com merge commit. Só age quando o diff da merge-base até a produção não é vazio: o merge commit de cada promoção não muda a árvore e não gera back-merge (sem ciclo).
+- **`production-guard.yml`** só reage a Deploy de produção disparado por push que falhou com o passo de publicação executado. Escolhe o último Deploy verde que publicou de verdade (push, ou rollback anterior identificado por `run-name: rollback <sha40>`), dispara `workflow_dispatch` com `rollback_sha`, espera e avisa o resultado. O rollback não dispara outro rollback.
+- Congelar produção sem voltar à janela: `PRODUCTION_FREEZE=true` (variável) ou rótulo `hold` no PR de release.
+- Avisos: `CD_NOTIFY_URL` (variável, URL ntfy) e `CD_NOTIFY_TOKEN` (segredo); sem eles, o aviso fica no resumo do job.
+
+Testes sem rede: `test/release-validated-sha.test.sh` e `test/production-guard.test.sh`.
