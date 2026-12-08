@@ -93,4 +93,13 @@ push main com conteúdo fora de homolog/develop → PR de back-merge   (back-mer
 - Congelar produção sem voltar à janela: `PRODUCTION_FREEZE=true` (variável) ou rótulo `hold` no PR de release.
 - Avisos: `CD_NOTIFY_URL` (variável, URL ntfy) e `CD_NOTIFY_TOKEN` (segredo); sem eles, o aviso fica no resumo do job.
 
-Testes sem rede: `test/release-validated-sha.test.sh` e `test/production-guard.test.sh`.
+Testes sem rede: `test/release-validated-sha.test.sh` , `test/production-guard.test.sh` e `test/reuse-verified-tree.test.sh`.
+
+### Verify por árvore já verificada (promoções sem fila)
+
+Um PR de promoção (`develop → homolog`, `homolog → main`) testa o merge commit do `pull_request`. Quando a árvore desse merge (tree SHA) é **idêntica** a uma árvore que já passou na suíte completa, rodar tudo de novo só ocupa a fila dos runners. Duas peças resolvem:
+
+- **`.github/actions/record-verified-tree`** (último passo do job de verificação, só quando a suíte completa passou): grava `refs/verified-trees/<tree>` → tag anotado apontando para o commit testado, com `run_id`, `run_url`, `head_sha` e `tested_sha` na mensagem. Usa o token do App (contents write). O ref não é branch nem tag: não dispara workflow.
+- **`.github/workflows/reuse-verified-tree.yml`** (job `reuse` em runner hospedado, sem checkout): lê o registro da árvore do merge atual e confere pela API que o tag aponta para um commit com essa árvore, que a execução existe, é deste repositório e do `ci.yml`, tem o mesmo head e que cada check pedido (`check_names`) teve job `success` nela. Só então publica cada check como `success` no head do PR (check-run do GitHub Actions, `details_url` e resumo com o link do run original) e devolve `reused=true`. O job de verificação do chamador usa `needs: reuse` e `if: ${{ !cancelled() && needs.reuse.outputs.reused != 'true' }}`: é pulado sem entrar na fila.
+
+Garantias: qualquer arquivo diferente muda o tree SHA (sem registro → suíte normal); erro de API, registro inconsistente, job original vermelho, PR de fork ou par fora de `promotions` → suíte normal; publicação parcial desfaz os `success` já publicados (`cancelled`). Exemplo: [`examples/caller-ci-reuse-verified-tree.yml`](examples/caller-ci-reuse-verified-tree.yml). Limite de confiança: quem tem escrita no repositório pode gravar o ref, mas a conferência exige uma execução real verde do `ci.yml` com a mesma árvore no commit registrado.

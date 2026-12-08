@@ -1,0 +1,150 @@
+# Verify por árvore já verificada: num PR de promoção (develop → homolog, homolog → main) cuja árvore testada
+# (o merge commit do pull_request) é IDÊNTICA a uma árvore que já passou na suíte completa, publica os checks
+# obrigatórios como success, com link para a execução original, e devolve reused=true para o chamador pular a
+# suíte. Qualquer diferença de arquivo muda o tree SHA e a suíte roda normalmente.
+#
+# Como o repositório que chama usa (no workflow de CI):
+#
+#   jobs:
+#     reuse:
+#       if: >-
+#         github.event_name == 'pull_request' &&
+#         ((github.head_ref == 'develop' && github.base_ref == 'homolog') ||
+#          (github.head_ref == 'homolog' && github.base_ref == 'main'))
+#       uses: andersonflima/pr-automation/.github/workflows/reuse-verified-tree.yml@v1
+#       permissions:
+#         contents: read
+#         actions: read
+#         checks: write
+#     verify:
+#       needs: reuse
+#       if: ${{ !cancelled() && needs.reuse.outputs.reused != 'true' }}
+#       ...
+#       steps:
+#         ...
+#         - uses: andersonflima/pr-automation/.github/actions/record-verified-tree@v1   # último passo
+#
+# O registro (refs/verified-trees/<tree>) vem da ação record-verified-tree. Antes de reaproveitar, este workflow
+# confere pela API: o tag aponta para um commit cuja árvore é a testada agora; a execução registrada existe, é deste
+# repositório e deste arquivo de workflow, tem o mesmo head; e cada check pedido teve job com conclusão success nela.
+# Qualquer falha de API ou de conferência devolve reused=false (a suíte roda). Roda em runner hospedado, sem checkout,
+# para não entrar na fila dos self-hosted.
+name: reuse-verified-tree
+
+on:
+  workflow_call:
+    inputs:
+      check_names:
+        description: Nomes dos checks obrigatórios (um por linha) que a execução original precisa ter verdes e que são publicados.
+        type: string
+        default: verify
+      workflow_file:
+        description: Arquivo do workflow de CI que produziu o registro (nome em .github/workflows).
+        type: string
+        default: ci.yml
+      promotions:
+        description: Pares origem:destino (separados por vírgula) em que o reuso vale.
+        type: string
+        default: develop:homolog,homolog:main
+      dry_run:
+        description: Só decide e relata, sem publicar checks (devolve reused=false).
+        type: boolean
+        default: false
+    outputs:
+      reused:
+        description: true quando os checks foram publicados a partir de uma árvore já verificada.
+        value: ${{ jobs.lookup.outputs.reused }}
+      source_run_url:
+        description: Execução original que verificou a árvore.
+        value: ${{ jobs.lookup.outputs.source_run_url }}
+
+jobs:
+  lookup:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      reused: ${{ steps.decide.outputs.reused }}
+      source_run_url: ${{ steps.decide.outputs.source_run_url }}
+    steps:
+      - name: Árvore já verificada?
+        id: decide
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EVENT: ${{ github.event_name }}
+          TESTED_SHA: ${{ github.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          HEAD_REF: ${{ github.event.pull_request.head.ref }}
+          BASE_REF: ${{ github.event.pull_request.base.ref }}
+          HEAD_REPO: ${{ github.event.pull_request.head.repo.full_name }}
+          CHECK_NAMES: ${{ inputs.check_names }}
+          WORKFLOW_FILE: ${{ inputs.workflow_file }}
+          PROMOTIONS: ${{ inputs.promotions }}
+          DRY_RUN: ${{ inputs.dry_run }}
+        run: |
+          set -uo pipefail
+          api="repos/$GITHUB_REPOSITORY"
+          no() {
+            echo "Sem reuso: $1 — a suíte roda normalmente."
+            echo "- Sem reuso: $1 (a suíte roda normalmente)." >> "$GITHUB_STEP_SUMMARY"
+            echo "reused=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          }
+          [ "$EVENT" = pull_request ] || no "evento $EVENT não é pull_request"
+          case ",$(printf '%s' "$PROMOTIONS" | tr -d ' ')," in
+            *",$HEAD_REF:$BASE_REF,"*) ;;
+            *) no "PR $HEAD_REF → $BASE_REF não é promoção ($PROMOTIONS)" ;;
+          esac
+          [ "$HEAD_REPO" = "$GITHUB_REPOSITORY" ] || no "PR vem de outro repositório ($HEAD_REPO)"
+          sha40='^[0-9a-f]{40}$'
+          printf '%s' "$HEAD_SHA" | grep -Eq "$sha40" || no "head inválido"
+          tree=$(gh api "$api/git/commits/$TESTED_SHA" --jq '.tree.sha' 2>/dev/null) || no "não li a árvore de $TESTED_SHA"
+          printf '%s' "$tree" | grep -Eq "$sha40" || no "árvore inválida para $TESTED_SHA"
+          ref=$(gh api "$api/git/ref/verified-trees/$tree" 2>/dev/null) || no "árvore $tree nunca passou na suíte completa"
+          [ "$(jq -r '.ref' <<<"$ref")" = "refs/verified-trees/$tree" ] || no "registro com ref inesperado"
+          [ "$(jq -r '.object.type' <<<"$ref")" = tag ] || no "registro não é um tag anotado"
+          tag=$(gh api "$api/git/tags/$(jq -r '.object.sha' <<<"$ref")" 2>/dev/null) || no "não li o tag do registro"
+          msg=$(jq -r '.message' <<<"$tag")
+          field() { sed -nE "s/^$1: ([^ ]+)\$/\\1/p" <<<"$msg" | head -n1; }
+          rec_tree=$(field tree); rec_tested=$(field tested_sha); rec_head=$(field head_sha); run_id=$(field run_id)
+          [ "$rec_tree" = "$tree" ] || no "registro de outra árvore ($rec_tree)"
+          [ "$(jq -r '.object.type' <<<"$tag")" = commit ] && [ "$(jq -r '.object.sha' <<<"$tag")" = "$rec_tested" ] \
+            || no "tag do registro não aponta para o commit testado"
+          [ "$(gh api "$api/git/commits/$rec_tested" --jq '.tree.sha' 2>/dev/null)" = "$tree" ] \
+            || no "commit registrado $rec_tested não tem a árvore $tree"
+          printf '%s' "$run_id" | grep -Eq '^[0-9]+$' || no "run_id inválido no registro"
+          run=$(gh api "$api/actions/runs/$run_id" 2>/dev/null) || no "execução $run_id não encontrada"
+          [ "$(jq -r '.repository.full_name' <<<"$run")" = "$GITHUB_REPOSITORY" ] || no "execução $run_id é de outro repositório"
+          [ "$(jq -r '.path' <<<"$run" | sed 's/@.*//')" = ".github/workflows/$WORKFLOW_FILE" ] || no "execução $run_id não é do $WORKFLOW_FILE"
+          [ "$(jq -r '.head_sha' <<<"$run")" = "$rec_head" ] || no "head da execução $run_id difere do registro"
+          run_url=$(jq -r '.html_url' <<<"$run")
+          jobs=$(gh api "$api/actions/runs/$run_id/jobs?filter=latest&per_page=100" 2>/dev/null) || no "não li os jobs de $run_id"
+          names=()
+          while IFS= read -r name; do
+            name=$(printf '%s' "$name" | sed 's/^[[:space:]]*//; s/[[:space:]]*$//')
+            [ -n "$name" ] || continue
+            [ "$(jq --arg n "$name" '[.jobs[] | select(.name == $n and .conclusion == "success")] | length' <<<"$jobs")" -ge 1 ] \
+              || no "check \"$name\" não ficou verde na execução $run_id"
+            names+=("$name")
+          done <<<"$CHECK_NAMES"
+          [ "${#names[@]}" -gt 0 ] || no "nenhum check pedido"
+          if [ "$DRY_RUN" = true ]; then no "dry-run: reaproveitaria $run_url para a árvore $tree"; fi
+          summary="Árvore \`$tree\` idêntica à verificada em $run_url (commit testado \`$rec_tested\`). A suíte não roda de novo: qualquer diferença de arquivo mudaria o tree SHA."
+          created=()
+          for name in "${names[@]}"; do
+            if id=$(gh api -X POST "$api/check-runs" -f name="$name" -f head_sha="$HEAD_SHA" -f status=completed \
+                 -f conclusion=success -f details_url="$run_url" -f external_id="verified-tree:$tree" \
+                 -f "output[title]=Árvore já verificada" -f "output[summary]=$summary" --jq '.id' 2>/dev/null) && [ -n "$id" ]; then
+              created+=("$id")
+            else
+              # Publicação parcial: desfaz o que já foi publicado como success, para o deploy não aceitar check falso.
+              for c in "${created[@]}"; do
+                gh api -X PATCH "$api/check-runs/$c" -f conclusion=cancelled \
+                  -f "output[title]=Reuso desfeito" -f "output[summary]=Falha ao publicar os demais checks; a suíte roda." >/dev/null 2>&1 \
+                  || echo "::warning::não desfiz o check-run $c"
+              done
+              no "falha ao publicar o check \"$name\""
+            fi
+          done
+          echo "Reuso: ${#names[@]} check(s) publicados para $HEAD_SHA a partir de $run_url (árvore $tree)."
+          echo "- Reuso: $summary" >> "$GITHUB_STEP_SUMMARY"
+          { echo "reused=true"; echo "source_run_url=$run_url"; } >> "$GITHUB_OUTPUT"

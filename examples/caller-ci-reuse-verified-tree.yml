@@ -1,0 +1,44 @@
+# ENTREGA CONTÍNUA: verify por árvore já verificada. Trecho para o workflow de CI do repositório (ci.yml).
+# Num PR de promoção (develop → homolog, homolog → main) com a MESMA árvore de um merge já verificado, o job
+# `reuse` (runner hospedado, segundos) publica `verify` = success com link para a execução original e o job
+# `verify` (self-hosted) é pulado. Qualquer diferença de arquivo muda o tree SHA e a suíte roda normalmente.
+# O último passo do `verify` registra a árvore testada quando a suíte COMPLETA passou.
+name: CI
+
+on:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  reuse:
+    if: >-
+      github.event_name == 'pull_request' &&
+      ((github.head_ref == 'develop' && github.base_ref == 'homolog') ||
+       (github.head_ref == 'homolog' && github.base_ref == 'main'))
+    uses: andersonflima/pr-automation/.github/workflows/reuse-verified-tree.yml@v1
+    permissions:
+      contents: read
+      actions: read
+      checks: write
+    # with:
+    #   check_names: |          # todos os checks obrigatórios das branches de promoção
+    #     verify
+    #     mobile (typecheck e testes)
+
+  verify:
+    needs: reuse
+    if: ${{ !cancelled() && needs.reuse.outputs.reused != 'true' }}
+    runs-on: [self-hosted, linux]   # ex.: [self-hosted, linux, vps-self-hosted]
+    steps:
+      - uses: actions/checkout@v4
+      - run: echo "suíte completa aqui"
+      - name: Registrar árvore verificada
+        if: success()
+        continue-on-error: true
+        uses: andersonflima/pr-automation/.github/actions/record-verified-tree@v1
+        with:
+          app_id: ${{ vars.AUTOMATION_APP_ID }}
+          app_private_key: ${{ secrets.AUTOMATION_APP_PRIVATE_KEY }}
