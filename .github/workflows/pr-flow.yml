@@ -54,6 +54,10 @@ on:
         description: Valor da variável de repositório/organização HOMOLOG_FREEZE (o chamador passa o valor de vars.HOMOLOG_FREEZE). Com `true`, a promoção não liga o merge automático e desarma o que já estiver ligado.
         type: string
         default: ""
+      skip_same_tree:
+        description: Na promoção, não abre PR quando a integração não traz conteúdo novo para a promoção (só merge commits de back-merge), evitando ciclo de PRs vazios.
+        type: boolean
+        default: false
       dry_run:
         description: Só decide e relata (decisão de congelamento), sem abrir PR, armar, desarmar nem mergear.
         type: boolean
@@ -239,12 +243,17 @@ jobs:
           FREEZE_VAR: ${{ inputs.freeze_variable }}
           HOLD_LABELS: ${{ inputs.hold_labels }}
           DRY_RUN: ${{ inputs.dry_run }}
+          SKIP_SAME_TREE: ${{ inputs.skip_same_tree }}
         run: |
           eval "$ARM_MERGE"
           require_checks "$BASE"
           ahead=$(gh api "repos/$GITHUB_REPOSITORY/compare/$BASE...$HEAD" --jq '.ahead_by')
           if [ "$ahead" = "0" ]; then
             echo "$HEAD não tem nada à frente de $BASE."
+            exit 0
+          fi
+          if [ "$SKIP_SAME_TREE" = true ] && [ "$(gh api "repos/$GITHUB_REPOSITORY/compare/$BASE...$HEAD" --jq '.files | length')" = 0 ]; then
+            echo "$HEAD está $ahead commit(s) à frente de $BASE, mas sem conteúdo novo (só merge commits); nada a promover."
             exit 0
           fi
           pr=$(gh pr list --repo "$GITHUB_REPOSITORY" --base "$BASE" --head "$HEAD" --state open --json number --jq '.[0].number')
