@@ -1,0 +1,80 @@
+# Registra que a árvore git testada por este job passou na verificação completa.
+#
+# Use como ÚLTIMO passo do job de verificação, só quando a suíte completa rodou e passou:
+#
+#   - name: Registrar árvore verificada
+#     if: success() && steps.scope.outputs.skip != 'true'
+#     continue-on-error: true
+#     uses: andersonflima/pr-automation/.github/actions/record-verified-tree@v1
+#     with:
+#       app_id: ${{ vars.AUTOMATION_APP_ID }}
+#       app_private_key: ${{ secrets.AUTOMATION_APP_PRIVATE_KEY }}
+#
+# O registro é um tag anotado (objeto git, sem nome de tag publicado) apontando para o commit testado
+# (`github.sha`, que no pull_request é o merge commit refs/pull/N/merge) e guardado em
+# `refs/verified-trees/<tree sha>`. A mensagem do tag leva a execução (run_id, run_url), o commit testado e o head.
+# Escrever nesse ref exige contents: write; ele não dispara workflows (não é branch nem tag) e só quem tem escrita
+# no repositório consegue gravá-lo. O workflow reuse-verified-tree.yml lê o registro e ainda confere tudo pela API.
+name: record-verified-tree
+description: Registra a árvore git testada (tree SHA) como verificada com sucesso nesta execução.
+inputs:
+  app_id:
+    description: ID do GitHub App com contents write. Ignorado quando token é informado.
+    required: false
+    default: ""
+  app_private_key:
+    description: Chave privada do GitHub App.
+    required: false
+    default: ""
+  token:
+    description: Token com contents write (alternativa ao App).
+    required: false
+    default: ""
+outputs:
+  tree:
+    description: Tree SHA registrada (vazio quando não registrou).
+    value: ${{ steps.record.outputs.tree }}
+runs:
+  using: composite
+  steps:
+    - name: Token do App
+      id: app
+      if: inputs.token == ''
+      uses: actions/create-github-app-token@v2
+      with:
+        app-id: ${{ inputs.app_id }}
+        private-key: ${{ inputs.app_private_key }}
+    - name: Registrar árvore verificada
+      id: record
+      shell: bash
+      env:
+        GH_TOKEN: ${{ inputs.token || steps.app.outputs.token }}
+        TESTED_SHA: ${{ github.sha }}
+        HEAD_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+        PR_NUMBER: ${{ github.event.pull_request.number }}
+        RUN_EVENT: ${{ github.event_name }}
+        WORKFLOW_REF: ${{ github.workflow_ref }}
+        JOB_ID: ${{ github.job }}
+      run: |
+        set -euo pipefail
+        api="repos/$GITHUB_REPOSITORY"
+        tree=$(gh api "$api/git/commits/$TESTED_SHA" --jq '.tree.sha')
+        printf '%s' "$tree" | grep -Eq '^[0-9a-f]{40}$' || { echo "::error::tree inválida para $TESTED_SHA"; exit 1; }
+        # A árvore no disco precisa ser a do commit testado; outro checkout (ref diferente) não vale como registro.
+        if local_tree=$(git rev-parse --verify -q 'HEAD^{tree}' 2>/dev/null) && [ "$local_tree" != "$tree" ]; then
+          echo "::error::checkout ($local_tree) difere da árvore de $TESTED_SHA ($tree); não registro."
+          exit 1
+        fi
+        run_url="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
+        msg=$(printf 'verified-tree %s\n\ntree: %s\ntested_sha: %s\nhead_sha: %s\nrun_id: %s\nrun_attempt: %s\nrun_url: %s\nworkflow_ref: %s\njob: %s\nevent: %s\npr: %s\n' \
+          "$tree" "$tree" "$TESTED_SHA" "$HEAD_SHA" "$GITHUB_RUN_ID" "$GITHUB_RUN_ATTEMPT" "$run_url" "$WORKFLOW_REF" "$JOB_ID" "$RUN_EVENT" "${PR_NUMBER:-}")
+        tag=$(gh api -X POST "$api/git/tags" -f tag="verified-tree-$tree" -f message="$msg" \
+          -f object="$TESTED_SHA" -f type=commit --jq '.sha')
+        if gh api -X POST "$api/git/refs" -f ref="refs/verified-trees/$tree" -f sha="$tag" >/dev/null 2>&1; then
+          echo "Registro criado: refs/verified-trees/$tree → $run_url"
+        else
+          gh api -X PATCH "$api/git/refs/verified-trees/$tree" -f sha="$tag" -F force=true >/dev/null
+          echo "Registro atualizado: refs/verified-trees/$tree → $run_url"
+        fi
+        echo "tree=$tree" >> "$GITHUB_OUTPUT"
+        echo "- Árvore \`$tree\` registrada como verificada (commit testado \`$TESTED_SHA\`)." >> "$GITHUB_STEP_SUMMARY"
